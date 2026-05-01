@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """
-Record ALSA/USB audio (e.g. Seeed ReSpeaker Mic Array v2.0) to 16 kHz mono WAV chunks.
+Record ALSA/USB audio (e.g. Seeed ReSpeaker Mic Array v2.0) to 16 kHz mono chunks.
 
 Modes:
   segment  — back-to-back chunks (like record-respeaker-chunks.sh).
-  overlap  — one continuous capture; write WAVs on the same schedule as
+  overlap  — one continuous capture; write files on the same schedule as
              record-overlap.sh ([0, chunk], [step, step+chunk], …) without a
              second process opening the device.
+
+Output format: WAV (default) or MP3 via ffmpeg (libmp3lame, VBR).
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import shutil
+import subprocess
 import sys
 import wave
 from pathlib import Path
@@ -53,6 +57,59 @@ def _write_wav(path: Path, samples_int16: np.ndarray, rate: int) -> None:
         wf.writeframes(mono.tobytes())
 
 
+def _write_mp3(path: Path, samples_int16: np.ndarray, rate: int, vbr_quality: int) -> None:
+    """Encode mono s16le PCM via ffmpeg (libmp3lame). vbr_quality: ffmpeg -q:a 0 (best) … 9."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mono = samples_int16.reshape(-1).astype(np.dtype("<i2"), copy=False)
+    data = mono.tobytes()
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "s16le",
+                "-ac",
+                "1",
+                "-ar",
+                str(rate),
+                "-i",
+                "pipe:0",
+                "-c:a",
+                "libmp3lame",
+                "-q:a",
+                str(vbr_quality),
+                str(path),
+            ],
+            input=data,
+            check=True,
+        )
+    except FileNotFoundError as e:
+        raise SystemExit(
+            "ffmpeg not found in PATH (install ffmpeg; required for --encoding mp3)"
+        ) from e
+    except subprocess.CalledProcessError as e:
+        raise SystemExit(f"ffmpeg MP3 encode failed (exit {e.returncode})") from e
+
+
+def _write_chunk(
+    path: Path,
+    samples_int16: np.ndarray,
+    rate: int,
+    encoding: str,
+    mp3_vbr_quality: int,
+) -> None:
+    if encoding == "wav":
+        _write_wav(path, samples_int16, rate)
+    elif encoding == "mp3":
+        _write_mp3(path, samples_int16, rate, mp3_vbr_quality)
+    else:
+        raise SystemExit(f"Unknown encoding: {encoding!r}")
+
+
 def _timestamp() -> str:
     return _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
 
@@ -63,14 +120,17 @@ def run_segment(
     device,
     channels: int,
     channel_index: int,
+    encoding: str,
+    mp3_vbr_quality: int,
 ) -> None:
     chunk_frames = int(round(chunk_seconds * SAMPLE_RATE))
     if chunk_frames < 1:
         raise SystemExit("chunk_seconds too small for sample rate")
 
+    ext = ".wav" if encoding == "wav" else ".mp3"
     print(
-        f"segment: {chunk_seconds}s chunks → {outdir} "
-        f"(device={device!r}, ch={channel_index}/{channels})",
+        f"segment: {chunk_seconds}s chunks → {outdir} ({ext}, device={device!r}, "
+        f"ch={channel_index}/{channels})",
         flush=True,
     )
 
@@ -85,8 +145,14 @@ def run_segment(
             )
             sd.wait()
             mono = _pick_channel(block, channel_index)
-            path = outdir / f"respeaker_{_timestamp()}.wav"
-            _write_wav(path, _float_to_int16_mono(mono), SAMPLE_RATE)
+            path = outdir / f"respeaker_{_timestamp()}{ext}"
+            _write_chunk(
+                path,
+                _float_to_int16_mono(mono),
+                SAMPLE_RATE,
+                encoding,
+                mp3_vbr_quality,
+            )
             print(path, flush=True)
     except KeyboardInterrupt:
         print("\nStopped.", file=sys.stderr)
@@ -99,6 +165,8 @@ def run_overlap(
     device,
     channels: int,
     channel_index: int,
+    encoding: str,
+    mp3_vbr_quality: int,
 ) -> None:
     if step_seconds <= 0:
         raise SystemExit("step_seconds must be positive")
@@ -108,9 +176,10 @@ def run_overlap(
     if chunk_frames < 1 or step_frames < 1:
         raise SystemExit("chunk/step too small for sample rate")
 
+    ext = ".wav" if encoding == "wav" else ".mp3"
     print(
-        f"overlap: chunk={chunk_seconds}s step={step_seconds}s → {outdir} "
-        f"(device={device!r}, ch={channel_index}/{channels})",
+        f"overlap: chunk={chunk_seconds}s step={step_seconds}s → {outdir} ({ext}, "
+        f"device={device!r}, ch={channel_index}/{channels})",
         flush=True,
     )
     print(
@@ -144,8 +213,14 @@ def run_overlap(
                 start_l = start_g - offset
                 end_l = end_g - offset
                 window = buf[start_l:end_l]
-                path = outdir / f"respeaker_{_timestamp()}.wav"
-                _write_wav(path, _float_to_int16_mono(window), SAMPLE_RATE)
+                path = outdir / f"respeaker_{_timestamp()}{ext}"
+                _write_chunk(
+                    path,
+                    _float_to_int16_mono(window),
+                    SAMPLE_RATE,
+                    encoding,
+                    mp3_vbr_quality,
+                )
                 print(path, flush=True)
                 next_n += 1
 
@@ -178,13 +253,13 @@ def main() -> None:
         "--outdir",
         type=Path,
         default=Path("/data/audio-capture/chunks"),
-        help="Output directory for WAV files.",
+        help="Output directory for chunk files.",
     )
     p.add_argument(
         "--chunk-seconds",
         type=float,
         default=15.0,
-        help="Length of each WAV (segment mode) or window size (overlap mode).",
+        help="Length of each chunk in seconds (segment mode) or window size (overlap mode).",
     )
     p.add_argument(
         "--step-seconds",
@@ -214,11 +289,30 @@ def main() -> None:
         action="store_true",
         help="Print sounddevice device list and exit.",
     )
+    p.add_argument(
+        "--encoding",
+        choices=("wav", "mp3"),
+        default="wav",
+        help="Output container: wav (stdlib) or mp3 (ffmpeg libmp3lame VBR). Default: wav.",
+    )
+    p.add_argument(
+        "--mp3-vbr-quality",
+        type=int,
+        default=4,
+        metavar="Q",
+        help="ffmpeg -q:a for libmp3lame when encoding=mp3 (0 best … 9 smallest). Default: 4.",
+    )
     args = p.parse_args()
 
     if args.list_devices:
         print(sd.query_devices())
         return
+
+    if args.encoding == "mp3":
+        if not shutil.which("ffmpeg"):
+            raise SystemExit("ffmpeg not found in PATH (required for --encoding mp3)")
+        if not 0 <= args.mp3_vbr_quality <= 9:
+            raise SystemExit("--mp3-vbr-quality must be between 0 and 9")
 
     device = _parse_device(args.device)
 
@@ -229,6 +323,8 @@ def main() -> None:
             device,
             args.channels,
             args.channel_index,
+            args.encoding,
+            args.mp3_vbr_quality,
         )
     else:
         run_overlap(
@@ -238,6 +334,8 @@ def main() -> None:
             device,
             args.channels,
             args.channel_index,
+            args.encoding,
+            args.mp3_vbr_quality,
         )
 
 

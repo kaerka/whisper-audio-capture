@@ -31,11 +31,12 @@ echo
 
 while true; do
   mapfile -d '' files < <(
-    find "$CHUNK_DIR" -maxdepth 1 -type f -name '*.wav' -print0 | sort -z
+    find "$CHUNK_DIR" -maxdepth 1 -type f \( -name '*.wav' -o -name '*.mp3' \) -print0 | sort -z
   )
 
-  for wav in "${files[@]}"; do
-    base="$(basename "$wav" .wav)"
+  for media in "${files[@]}"; do
+    base="$(basename "$media")"
+    base="${base%.*}"
     done_file="$OUT_DIR/${base}.done"
     txt_file="$OUT_DIR/${base}.txt"
     srt_file="$OUT_DIR/${base}.srt"
@@ -43,21 +44,21 @@ while true; do
     [[ -f "$done_file" ]] && continue
 
     # Avoid processing a file that rsync/ffmpeg may still be writing.
-    size1="$(stat -c '%s' "$wav")"
+    size1="$(stat -c '%s' "$media")"
     sleep 1
-    size2="$(stat -c '%s' "$wav")"
+    size2="$(stat -c '%s' "$media")"
 
     if [[ "$size1" != "$size2" ]]; then
-      echo "Skipping still-growing file: $wav"
+      echo "Skipping still-growing file: $media"
       continue
     fi
 
-    echo "=== Processing: $wav ==="
+    echo "=== Processing: $media ==="
 
     tmpdir="$(mktemp -d)"
-    cp "$wav" "$tmpdir/"
+    cp "$media" "$tmpdir/"
 
-    "$WHISPER_BIN" "$tmpdir/$(basename "$wav")" \
+    "$WHISPER_BIN" "$tmpdir/$(basename "$media")" \
       --language "$LANGUAGE" \
       --task "$TASK" \
       --model "$MODEL" \

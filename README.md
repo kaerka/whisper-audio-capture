@@ -57,9 +57,24 @@ Runs `ffmpeg` in the background each iteration; stop with Ctrl+C.
 
 ### Python: `record_respeaker.py`
 
-Same sample rate and naming style (`respeaker_YYYYMMDD_HHMMSS.wav`) as the shell recorders, using [sounddevice](https://python-sounddevice.readthedocs.io/) (PortAudio). **Overlap mode** keeps a **single** capture stream and emits the same window spacing as `record-overlap.sh` (`[0, chunk]`, `[step, step+chunk]`, …), so it avoids the “device busy” failure mode of overlapping `ffmpeg` processes when `step < chunk`.
+Same sample rate and naming style (`respeaker_YYYYMMDD_HHMMSS.wav` or `.mp3`) as the shell recorders, using [sounddevice](https://python-sounddevice.readthedocs.io/) (PortAudio). **Overlap mode** keeps a **single** capture stream and emits the same window spacing as `record-overlap.sh` (`[0, chunk]`, `[step, step+chunk]`, …), so it avoids the “device busy” failure mode of overlapping `ffmpeg` processes when `step < chunk`.
 
-**System packages (Pi / Debian):** PortAudio headers/libraries for `pip install sounddevice`:
+**MP3 output:** pass `--encoding mp3` to write **libmp3lame** VBR files (smaller than WAV at 16 kHz mono). Requires **`ffmpeg` in `PATH`** (same as the shell recorders). Tune size vs quality with `--mp3-vbr-quality` (ffmpeg `-q:a`, **0 = best … 9 = smallest**, default **4**).
+
+**System packages (Pi / Debian):** The `sounddevice` wheel does **not** ship PortAudio; at import time it loads the system shared library. Install the **runtime** package first (this fixes `OSError: PortAudio library not found` after a successful `pip install`):
+
+```bash
+sudo apt update
+sudo apt install libportaudio2
+```
+
+For `--encoding mp3`, ensure FFmpeg is installed (often already on a capture Pi):
+
+```bash
+sudo apt install ffmpeg
+```
+
+If `pip install sounddevice` ever falls back to building from source, also install headers:
 
 ```bash
 sudo apt install portaudio19-dev
@@ -84,7 +99,14 @@ python record_respeaker.py --list-devices
 
 ```bash
 python record_respeaker.py --mode segment --outdir /data/audio-capture/chunks \
-  --chunk-seconds 15 --device 2 --channels 6 --channel-index 0
+  --chunk-seconds 15 --device 0 --channels 6 --channel-index 0
+```
+
+**Segment mode, MP3 chunks** (denser storage; Whisper still decodes MP3 fine):
+
+```bash
+python record_respeaker.py --mode segment --encoding mp3 --outdir /data/audio-capture/chunks \
+  --chunk-seconds 15 --device 0 --channels 6 --channel-index 0
 ```
 
 **Overlap mode** (default 15 s window, 13 s between writes; adjust with `--step-seconds`):
@@ -144,7 +166,7 @@ Common knobs inside these files (edit or fork): `MODEL`, `LANG`, `TASK`, `DEVICE
 | Script | Behavior |
 |--------|----------|
 | `whisper_combined_translate_medium_one.sh` | Usage: `./whisper_combined_translate_medium_one.sh <video-or-audio>`. Uses `/samba/Alex_voice/whisper-venv/bin/whisper`, **medium**, `translate`, `cuda`, **language autodetect**, skips if `.srt` exists. Extra flags: `--temperature 0`, `--beam_size 5`, `--condition_on_previous_text False`. Optional env: `MODEL`, `DEVICE`, `TASK`. |
-| `whisper_process_chunks.sh` | **Live / near-live pipeline:** watches a directory of `.wav` chunks, runs Whisper on each stable (finished growing) file, copies `.txt` and `.srt` to `OUT_DIR`, touches `basename.done`. Loops forever with a short sleep. |
+| `whisper_process_chunks.sh` | **Live / near-live pipeline:** watches a directory for `*.wav` and `*.mp3` chunks, runs Whisper on each stable (finished growing) file, copies `.txt` and `.srt` to `OUT_DIR`, touches `basename.done`. Loops forever with a short sleep. |
 
 `whisper_process_chunks.sh` defaults (override with args/env):
 
@@ -170,7 +192,7 @@ OUT_DIR=/data/out MODEL=large ./whisper_process_chunks.sh /data/incoming/chunks
 ## Wiring Pi → Mercury
 
 - Point `OUTDIR` on the Pi at a directory that Mercury can read (NFS, Samba, `rsync`, etc.), **or** sync chunks periodically and run `whisper_process_chunks.sh` on the synced folder.
-- Match sample rate and channel layout: scripts already emit **16 kHz mono WAV**, which Whisper handles well.
+- Match sample rate and channel layout: capture is **16 kHz mono** (WAV or MP3 from `record_respeaker.py`), which Whisper handles well.
 
 ---
 
